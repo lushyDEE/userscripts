@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         AI Chat QoL Suite
 // @namespace    https://github.com/lushyDEE/userscripts
-// @version      2.3.0
+// @version      2.4.0
 // @author       lushy
-// @description  Prompt jump rail, compact code blocks, and paste-to-.txt uploader for AI chat sites.
+// @description  Prompt jump rail, prompt library, draft saver, chat export, reply alerts, compact code blocks and paste-to-.txt for AI chat sites.
 // @license      MIT
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -2414,6 +2414,7 @@
   }
 
   function closeSubPanels(instant) {
+    closeTools();
     setListOpen(false, instant);
     setTxtOpen(false, instant);
     setRailOpen(false, instant);
@@ -2672,7 +2673,7 @@
       15,
     );
     collapseBtn = makeDockBtn(ICONS.chevRight, "Collapse dock", () => setDockCollapsed(true, true), 14);
-    dockEl.append(railBtn.btn, txtBtn.btn, codeBtn.btn, collapseBtn.btn);
+    dockEl.append(railBtn.btn, txtBtn.btn, codeBtn.btn, makeToolsButton(), collapseBtn.btn);
 
     // Toggleable Jump Rail Wheel Wing (appears beside the dock)
     railPanel = makeEl("aside", STYLES.railPanel);
@@ -3252,5 +3253,487 @@
     window.setTimeout(() => refreshAll(false), 1200);
   }
 
+  // -------------------- Tools: Prompts, Drafts, Export, Reply Alert --------------------
+
+  const TOOL_ICON = ["M4 19.5A2.5 2.5 0 0 1 6.5 17H20", "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"];
+  const COMPOSER_SEL =
+    "#prompt-textarea,div.ProseMirror[contenteditable='true'],rich-textarea [contenteditable='true'],[contenteditable='true'][role='textbox'],textarea:not([readonly]),div[contenteditable='true']";
+  const STOP_LABEL_RE = /^(stop|stop (generating|streaming|response|responding|answering)|停止.*)$/i;
+  const MAX_DRAFTS = 30;
+
+  const tools = {
+    prompts: loadSetting("prompts", []),
+    drafts: Boolean(loadSetting("draftSaver", true)),
+    alert: Boolean(loadSetting("replyAlert", true)),
+  };
+
+  let toolsPanel = null;
+  let slashMenu = null;
+  let draftChip = null;
+  let slashMatches = [];
+  let slashIndex = 0;
+  let draftTimer = 0;
+  let liveDraftKey = "";
+  let lastSendAt = 0;
+  let checkedDraftKey = "";
+  let busySince = 0;
+  let savedTitle = null;
+  let alertAudio = null;
+
+  function findComposer() {
+    let best = null;
+    let bestTop = -1;
+    document.querySelectorAll(COMPOSER_SEL).forEach((node) => {
+      if (node.closest("#" + HOST_ID)) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 80 && rect.height > 0 && rect.top >= bestTop) {
+        best = node;
+        bestTop = rect.top;
+      }
+    });
+    return best;
+  }
+
+  function composerFrom(target) {
+    const node = target instanceof Element ? target.closest(COMPOSER_SEL) : null;
+    return node && node === findComposer() ? node : null;
+  }
+
+  function readComposer(node) {
+    const raw = node.tagName === "TEXTAREA" ? node.value : node.innerText;
+    return (raw || "").replace(/\u200b/g, "").replace(/\n$/, "");
+  }
+
+  function writeComposer(node, text, replaceAll) {
+    node.focus();
+    if (node.tagName === "TEXTAREA") {
+      const start = replaceAll ? 0 : node.selectionStart;
+      const end = replaceAll ? node.value.length : node.selectionEnd;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(node, node.value.slice(0, start) + text + node.value.slice(end));
+      node.selectionStart = node.selectionEnd = start + text.length;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
+    const selection = window.getSelection();
+    if (replaceAll || !node.contains(selection.anchorNode)) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      if (!replaceAll) range.collapse(false);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    document.execCommand("insertText", false, text);
+  }
+
+  function toolButton(label, onClick) {
+    const pal = palette();
+    const btn = makeEl(
+      "button",
+      `border:1px solid ${pal.border};background:${pal.btnBg};color:${pal.text};border-radius:8px;padding:6px 10px;cursor:pointer;font:inherit;text-align:left`,
+      label,
+    );
+    btn.type = "button";
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function floatingBox(extra) {
+    const pal = palette();
+    const box = makeEl(
+      "div",
+      `position:fixed;display:flex;flex-direction:column;gap:6px;box-sizing:border-box;padding:10px;border-radius:14px;overflow:auto;z-index:2147483646;background:${pal.surfaceSolid};color:${pal.text};border:1px solid ${pal.border};box-shadow:${pal.shadow};font:12px/1.4 system-ui,sans-serif;${extra}`,
+    );
+    box.addEventListener("keydown", (e) => e.stopPropagation());
+    shadowRoot.appendChild(box);
+    return box;
+  }
+
+  function closeTools() {
+    if (toolsPanel) toolsPanel.remove();
+    toolsPanel = null;
+  }
+
+  function savePrompts() {
+    saveSetting("prompts", tools.prompts);
+  }
+
+  function openTools() {
+    closeTools();
+    closeSubPanels(true);
+    const pal = palette();
+    const side = userState.side === "left" ? "left" : "right";
+    toolsPanel = floatingBox(
+      `top:50%;transform:translateY(-50%);${side}:62px;width:min(300px,calc(100vw - 76px));max-height:80vh`,
+    );
+    const field = `width:100%;box-sizing:border-box;border:1px solid ${pal.border};background:${pal.inputBg};color:${pal.text};border-radius:8px;padding:6px 8px;font:inherit`;
+
+    toolsPanel.append(makeEl("strong", null, "Prompt library"));
+    if (!tools.prompts.length) {
+      toolsPanel.append(makeEl("span", `color:${pal.muted}`, "Save a prompt, then type / in the chat box."));
+    }
+    tools.prompts.forEach((item, index) => {
+      const row = makeEl("div", "display:flex;gap:4px");
+      const use = toolButton(item.name, () => {
+        const composer = findComposer();
+        if (!composer) return showToast("Chat box not found");
+        writeComposer(composer, item.text, false);
+        closeTools();
+      });
+      use.style.flex = "1";
+      use.title = item.text.slice(0, 300);
+      const edit = toolButton("Edit", () => {
+        nameInput.value = item.name;
+        textInput.value = item.text;
+        textInput.focus();
+      });
+      const remove = toolButton("✕", () => {
+        tools.prompts.splice(index, 1);
+        savePrompts();
+        openTools();
+      });
+      remove.setAttribute("aria-label", "Delete " + item.name);
+      row.append(use, edit, remove);
+      toolsPanel.append(row);
+    });
+
+    const nameInput = makeEl("input", field);
+    nameInput.placeholder = "Name (used after /)";
+    const textInput = makeEl("textarea", field + ";resize:vertical;min-height:64px");
+    textInput.placeholder = "Prompt text";
+    const save = toolButton("Save prompt", () => {
+      const name = nameInput.value.trim();
+      const text = textInput.value.trim();
+      if (!name || !text) return showToast("Add a name and some text");
+      const existing = tools.prompts.find((item) => item.name === name);
+      if (existing) existing.text = text;
+      else tools.prompts.push({ name, text });
+      savePrompts();
+      openTools();
+    });
+    toolsPanel.append(nameInput, textInput, save);
+
+    const toggle = (label, key, settingKey) => {
+      const btn = toolButton(`${label}: ${tools[key] ? "On" : "Off"}`, () => {
+        tools[key] = !tools[key];
+        saveSetting(settingKey, tools[key]);
+        if (key === "drafts" && !tools[key]) saveSetting("drafts", {});
+        openTools();
+      });
+      return btn;
+    };
+    toolsPanel.append(
+      makeEl("strong", "margin-top:6px", "Chat"),
+      toolButton("Export chat as Markdown", exportChat),
+      toggle("Draft saver", "drafts", "draftSaver"),
+      toggle("Reply-done alert", "alert", "replyAlert"),
+    );
+  }
+
+  function makeToolsButton() {
+    const ctrl = makeDockBtn(TOOL_ICON, "Prompts and tools (Alt+P)", () => (toolsPanel ? closeTools() : openTools()), 15);
+    return ctrl.btn;
+  }
+
+  // Slash menu
+
+  function closeSlash() {
+    if (slashMenu) slashMenu.remove();
+    slashMenu = null;
+    slashMatches = [];
+  }
+
+  function pickSlash(index) {
+    const composer = findComposer();
+    const item = slashMatches[index];
+    closeSlash();
+    if (composer && item) writeComposer(composer, item.text, true);
+  }
+
+  function updateSlash(composer) {
+    const match = /^\/([^\n\/]{0,40})$/.exec(readComposer(composer));
+    const query = match ? match[1].toLowerCase() : null;
+    const found = query === null ? [] : tools.prompts.filter((p) => p.name.toLowerCase().includes(query)).slice(0, 6);
+    closeSlash();
+    if (!found.length) return;
+    slashMatches = found;
+    slashIndex = 0;
+    const rect = composer.getBoundingClientRect();
+    slashMenu = floatingBox(
+      `left:${Math.max(8, rect.left)}px;bottom:${window.innerHeight - rect.top + 8}px;width:min(320px,calc(100vw - 16px));max-height:260px`,
+    );
+    found.forEach((item, index) => {
+      const btn = toolButton("/" + item.name, () => pickSlash(index));
+      // Keeps the caret in the chat box while clicking
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      slashMenu.append(btn);
+    });
+    paintSlash();
+  }
+
+  function paintSlash() {
+    const pal = palette();
+    Array.from(slashMenu.children).forEach((btn, index) => {
+      btn.style.background = index === slashIndex ? pal.accentSoft : pal.btnBg;
+    });
+  }
+
+  function handleToolKeys(e) {
+    if (!userState.enabled || !isSupportedRoute()) return;
+    if (slashMenu) {
+      const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+      if (step || e.key === "Enter" || e.key === "Tab" || e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (step) {
+          slashIndex = (slashIndex + step + slashMatches.length) % slashMatches.length;
+          paintSlash();
+        } else if (e.key === "Escape") closeSlash();
+        else pickSlash(slashIndex);
+        return;
+      }
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyP") {
+      e.preventDefault();
+      if (toolsPanel) closeTools();
+      else openTools();
+      return;
+    }
+    if (e.key === "Escape") closeTools();
+    if (e.key === "Enter" && !e.shiftKey && composerFrom(e.target)) lastSendAt = Date.now();
+  }
+
+  // Draft saver
+
+  function draftKey() {
+    return window.location.hostname + window.location.pathname;
+  }
+
+  function storeDraft(key, text) {
+    const all = loadSetting("drafts", {});
+    if (text.trim()) all[key] = { text, at: Date.now() };
+    else delete all[key];
+    Object.keys(all)
+      .sort((a, b) => all[b].at - all[a].at)
+      .slice(MAX_DRAFTS)
+      .forEach((old) => delete all[old]);
+    saveSetting("drafts", all);
+  }
+
+  function hideDraftChip() {
+    if (draftChip) draftChip.remove();
+    draftChip = null;
+  }
+
+  function handleToolInput(e) {
+    if (!userState.enabled || !isSupportedRoute()) return;
+    const composer = composerFrom(e.target);
+    if (!composer) return;
+    updateSlash(composer);
+    if (!tools.drafts) return;
+    hideDraftChip();
+    const key = draftKey();
+    window.clearTimeout(draftTimer);
+    draftTimer = window.setTimeout(() => {
+      const text = readComposer(composer);
+      if (!composer.isConnected || draftKey() !== key) return;
+      liveDraftKey = text.trim() ? key : "";
+      storeDraft(key, text);
+    }, 400);
+  }
+
+  function checkDraft() {
+    if (!tools.drafts) return;
+    const composer = findComposer();
+    if (!composer) return;
+    const key = draftKey();
+    const empty = !readComposer(composer).trim();
+
+    // Sent or deleted text should not come back
+    if (liveDraftKey && empty && (liveDraftKey === key || Date.now() - lastSendAt < 5000)) {
+      storeDraft(liveDraftKey, "");
+      liveDraftKey = "";
+    }
+
+    if (key === checkedDraftKey) return;
+    checkedDraftKey = key;
+    hideDraftChip();
+    const draft = loadSetting("drafts", {})[key];
+    if (!draft || !empty) return;
+    draftChip = floatingBox("left:50%;top:14px;transform:translateX(-50%);flex-direction:row;align-items:center");
+    draftChip.append(
+      makeEl("span", null, "Unsent draft found"),
+      toolButton("Restore", () => {
+        const target = findComposer();
+        if (target) writeComposer(target, draft.text, true);
+        hideDraftChip();
+      }),
+      toolButton("Discard", () => {
+        storeDraft(key, "");
+        hideDraftChip();
+      }),
+    );
+  }
+
+  // Chat export
+
+  function toMarkdown(node) {
+    if (node.nodeType === Node.TEXT_NODE) return (node.nodeValue || "").replace(/\s+/g, " ");
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    const tag = node.tagName;
+    if (["BUTTON", "SVG", "STYLE", "SCRIPT", "NOSCRIPT"].includes(tag.toUpperCase())) return "";
+    if (node.hasAttribute(CODE_BAR_ATTR) || isHiddenNode(node)) return "";
+    if (tag === "PRE") {
+      const code = node.querySelector("code, .cm-content") || node;
+      const lang = (/language-([\w+#-]+)/.exec(code.className || "") || [])[1] || "";
+      const read = (n) => (n.nodeName === "BR" ? "\n" : n.nodeType === 3 ? n.nodeValue : Array.from(n.childNodes, read).join(""));
+      const body = read(code).replace(/\n$/, "");
+      const fence = body.includes("```") ? "````" : "```";
+      return `\n\n${fence}${lang}\n${body}\n${fence}\n\n`;
+    }
+    if (tag === "TABLE") {
+      const rows = Array.from(node.querySelectorAll("tr"), (tr) =>
+        Array.from(tr.children, (cell) => toMarkdown(cell).trim().replace(/\n+/g, " ").replace(/\|/g, "\\|")),
+      );
+      if (!rows.length) return "";
+      rows.splice(1, 0, rows[0].map(() => "---"));
+      return "\n\n" + rows.map((r) => `| ${r.join(" | ")} |`).join("\n") + "\n\n";
+    }
+    const inner = Array.from(node.childNodes, toMarkdown).join("");
+    if (/^H[1-6]$/.test(tag)) return `\n\n${"#".repeat(Number(tag[1]))} ${inner.trim()}\n\n`;
+    if (tag === "BR") return "\n";
+    if (tag === "HR") return "\n\n---\n\n";
+    if (tag === "CODE") return "`" + node.textContent + "`";
+    if ((tag === "STRONG" || tag === "B") && inner.trim()) return `**${inner.trim()}**`;
+    if ((tag === "EM" || tag === "I") && inner.trim()) return `*${inner.trim()}*`;
+    if (tag === "A" && /^https?:/.test(node.href)) return `[${inner.trim()}](${node.href})`;
+    if (tag === "LI") {
+      const list = node.parentElement;
+      const mark = list && list.tagName === "OL" ? `${Array.from(list.children).indexOf(node) + 1}. ` : "- ";
+      return "\n" + mark + inner.trim().replace(/\n+/g, "\n").replace(/\n/g, "\n   ");
+    }
+    if (tag === "BLOCKQUOTE") return "\n\n" + inner.trim().replace(/^/gm, "> ") + "\n\n";
+    if (["P", "DIV", "UL", "OL", "SECTION", "ARTICLE"].includes(tag)) return `\n\n${inner}\n\n`;
+    return inner;
+  }
+
+  // Tidies spacing everywhere except inside fenced code
+  function tidyMarkdown(text) {
+    return text
+      .split(/(^(?:````|```)[^\n]*\n[\s\S]*?\n(?:````|```)$)/m)
+      .map((part, i) => (i % 2 ? part : part.replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+(?![ \t]*(?:[-\d]))/g, "\n").replace(/\n{3,}/g, "\n\n")))
+      .join("")
+      .trim();
+  }
+
+  function exportChat() {
+    const users = findPromptEntries().map((entry) => entry.element);
+    let replies = [];
+    try {
+      replies = Array.from(document.querySelectorAll(activeAdapter.aiExclude)).filter(
+        (node) => !users.some((u) => u.contains(node) || node.contains(u)) && !node.closest(".ds-think-content"),
+      );
+    } catch (err) {
+      replies = [];
+    }
+    replies = replies.filter((node) => !replies.some((other) => other !== node && other.contains(node)));
+    const turns = [...users.map((el) => ({ el, who: "You" })), ...replies.map((el) => ({ el, who: "Assistant" }))].sort(
+      (a, b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1),
+    );
+    if (!turns.length) return showToast("No messages found on this page");
+
+    let previous = "";
+    const parts = [`# ${document.title || "Chat"}`];
+    turns.forEach(({ el, who }) => {
+      const body = tidyMarkdown(toMarkdown(el));
+      if (!body) return;
+      if (who !== previous) parts.push(`## ${who}`);
+      previous = who;
+      parts.push(body);
+    });
+    const slug = (document.title || "chat").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
+    triggerDownload(parts.join("\n\n") + "\n", (slug || "chat") + ".md", "text/markdown;charset=utf-8");
+    showToast(replies.length ? "Chat exported" : "Exported your prompts only: no replies found");
+  }
+
+  // Reply-done alert
+
+  function isGenerating() {
+    return Array.from(document.querySelectorAll("button,[role='button']")).some((btn) => {
+      const label = (btn.getAttribute("aria-label") || "").trim();
+      const isStop = STOP_LABEL_RE.test(label) || btn.getAttribute("data-testid") === "stop-button";
+      return isStop && btn.getClientRects().length > 0;
+    });
+  }
+
+  function beep() {
+    if (!alertAudio) return;
+    [660, 880].forEach((hz, i) => {
+      const osc = alertAudio.createOscillator();
+      const gain = alertAudio.createGain();
+      const start = alertAudio.currentTime + i * 0.15;
+      osc.frequency.value = hz;
+      gain.gain.setValueAtTime(0.08, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.3);
+      osc.connect(gain).connect(alertAudio.destination);
+      osc.start(start);
+      osc.stop(start + 0.3);
+    });
+  }
+
+  function clearAlertTitle() {
+    if (savedTitle === null) return;
+    if (document.title.startsWith("✓ ")) document.title = savedTitle;
+    savedTitle = null;
+  }
+
+  function checkReply() {
+    if (!tools.alert) return;
+    if (isGenerating()) {
+      busySince = busySince || Date.now();
+      return;
+    }
+    const longRun = busySince && Date.now() - busySince > 5000;
+    busySince = 0;
+    if (!longRun || (!document.hidden && document.hasFocus())) return;
+    clearAlertTitle();
+    savedTitle = document.title;
+    document.title = "✓ Reply ready · " + savedTitle;
+    beep();
+  }
+
+  function initTools() {
+    window.addEventListener("keydown", handleToolKeys, true);
+    document.addEventListener("input", handleToolInput, true);
+    window.addEventListener("focus", clearAlertTitle);
+    document.addEventListener(
+      "pointerdown",
+      (e) => {
+        // Browsers only allow sound after a click on the page
+        const Ctor = window.AudioContext || window.webkitAudioContext;
+        if (!alertAudio && Ctor) alertAudio = new Ctor();
+        else if (alertAudio && alertAudio.state === "suspended") alertAudio.resume();
+        const path = e.composedPath();
+        if (toolsPanel && !path.includes(toolsPanel) && !path.includes(dockEl)) closeTools();
+        const btn = e.target instanceof Element ? e.target.closest("button") : null;
+        if (btn && /send|submit/i.test((btn.getAttribute("aria-label") || "") + (btn.getAttribute("data-testid") || ""))) {
+          lastSendAt = Date.now();
+        }
+      },
+      true,
+    );
+    window.setInterval(() => {
+      if (!userState.enabled || !isSupportedRoute()) {
+        closeTools();
+        closeSlash();
+        hideDraftChip();
+        return;
+      }
+      checkDraft();
+      checkReply();
+    }, 1000);
+  }
+
   init();
+  initTools();
 })();
