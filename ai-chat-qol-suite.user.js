@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Chat QoL Suite
 // @namespace    https://github.com/lushyDEE/userscripts
-// @version      2.4.0
+// @version      2.4.1
 // @author       lushy
 // @description  Prompt jump rail, prompt library, draft saver, chat export, reply alerts, compact code blocks and paste-to-.txt for AI chat sites.
 // @license      MIT
@@ -3284,11 +3284,18 @@
     "#prompt-textarea,div.ProseMirror[contenteditable='true'],rich-textarea [contenteditable='true'],[contenteditable='true'][role='textbox'],textarea:not([readonly]),div[contenteditable='true']";
   const STOP_LABEL_RE = /^(stop|stop (generating|streaming|response|responding|answering)|停止.*)$/i;
   const MAX_DRAFTS = 30;
+  const VOLUMES = { Low: 0.03, Medium: 0.08, High: 0.2 };
 
   const tools = {
     prompts: loadSetting("prompts", []),
     drafts: Boolean(loadSetting("draftSaver", true)),
     alert: Boolean(loadSetting("replyAlert", true)),
+    sound: Boolean(loadSetting("alertSound", true)),
+    title: Boolean(loadSetting("alertTitle", true)),
+    awayOnly: Boolean(loadSetting("alertAwayOnly", true)),
+    volume: loadSetting("alertVolume", "Medium"),
+    minSeconds: Number(loadSetting("alertMinSeconds", 5)),
+    slash: Boolean(loadSetting("slashMenu", true)),
   };
 
   let toolsPanel = null;
@@ -3300,7 +3307,7 @@
   let liveDraftKey = "";
   let lastSendAt = 0;
   let checkedDraftKey = "";
-  let busySince = 0;
+  let pending = null;
   let savedTitle = null;
   let alertAudio = null;
 
@@ -3437,20 +3444,49 @@
     });
     toolsPanel.append(nameInput, textInput, save);
 
-    const toggle = (label, key, settingKey) => {
-      const btn = toolButton(`${label}: ${tools[key] ? "On" : "Off"}`, () => {
+    const toggle = (label, key, settingKey) =>
+      toolButton(`${label}: ${tools[key] ? "On" : "Off"}`, () => {
         tools[key] = !tools[key];
         saveSetting(settingKey, tools[key]);
         if (key === "drafts" && !tools[key]) saveSetting("drafts", {});
         openTools();
       });
-      return btn;
-    };
+    const cycle = (label, key, settingKey, options, suffix) =>
+      toolButton(`${label}: ${tools[key]}${suffix}`, () => {
+        tools[key] = options[(options.indexOf(tools[key]) + 1) % options.length];
+        saveSetting(settingKey, tools[key]);
+        openTools();
+      });
+    const heading = (text) => makeEl("strong", "margin-top:6px", text);
+
     toolsPanel.append(
-      makeEl("strong", "margin-top:6px", "Chat"),
+      heading("Chat"),
       toolButton("Export chat as Markdown", exportChat),
       toggle("Draft saver", "drafts", "draftSaver"),
-      toggle("Reply-done alert", "alert", "replyAlert"),
+      toggle("/ prompt menu", "slash", "slashMenu"),
+      heading("Reply alert"),
+      toggle("Reply alert", "alert", "replyAlert"),
+      toggle("Sound", "sound", "alertSound"),
+      cycle("Volume", "volume", "alertVolume", Object.keys(VOLUMES), ""),
+      toggle("Tab title", "title", "alertTitle"),
+      toggle("Only when I'm away", "awayOnly", "alertAwayOnly"),
+      cycle("Skip replies under", "minSeconds", "alertMinSeconds", [0, 5, 15, 30, 60], "s"),
+      toolButton("Test alert", () => {
+        fireAlert();
+        window.setTimeout(clearAlertTitle, 3000);
+      }),
+      heading("Layout"),
+      toolButton(`Dock side: ${userState.side === "left" ? "Left" : "Right"}`, () => {
+        userState.side = userState.side === "left" ? "right" : "left";
+        saveSetting("side", userState.side);
+        refreshAll(true);
+        openTools();
+      }),
+      toolButton(`Compact code: ${userState.compactCode ? "On" : "Off"}`, () => {
+        toggleCompactCode();
+        refreshAll(false);
+        openTools();
+      }),
     );
   }
 
@@ -3475,7 +3511,7 @@
   }
 
   function updateSlash(composer) {
-    const match = /^\/([^\n\/]{0,40})$/.exec(readComposer(composer));
+    const match = tools.slash ? /^\/([^\n\/]{0,40})$/.exec(readComposer(composer)) : null;
     const query = match ? match[1].toLowerCase() : null;
     const found = query === null ? [] : tools.prompts.filter((p) => p.name.toLowerCase().includes(query)).slice(0, 6);
     closeSlash();
@@ -3524,7 +3560,8 @@
       return;
     }
     if (e.key === "Escape") closeTools();
-    if (e.key === "Enter" && !e.shiftKey && composerFrom(e.target)) lastSendAt = Date.now();
+    const composer = e.key === "Enter" && !e.shiftKey && !e.isComposing ? composerFrom(e.target) : null;
+    if (composer && readComposer(composer).trim()) armAlert();
   }
 
   // Draft saver
@@ -3680,7 +3717,7 @@
     showToast(replies.length ? "Chat exported" : "Exported your prompts only: no replies found");
   }
 
-  // Reply-done alert
+  // Reply-done alert: only after you send something, and only once per message
 
   function isGenerating() {
     return Array.from(document.querySelectorAll("button,[role='button']")).some((btn) => {
@@ -3690,6 +3727,23 @@
     });
   }
 
+  function replyLength() {
+    try {
+      let total = 0;
+      document.querySelectorAll(activeAdapter.aiExclude).forEach((node) => {
+        total += node.textContent.length;
+      });
+      return total;
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  function armAlert() {
+    lastSendAt = Date.now();
+    pending = { at: lastSendAt, length: replyLength(), changedAt: 0, sawStop: false };
+  }
+
   function beep() {
     if (!alertAudio) return;
     [660, 880].forEach((hz, i) => {
@@ -3697,7 +3751,7 @@
       const gain = alertAudio.createGain();
       const start = alertAudio.currentTime + i * 0.15;
       osc.frequency.value = hz;
-      gain.gain.setValueAtTime(0.08, start);
+      gain.gain.setValueAtTime(VOLUMES[tools.volume] || VOLUMES.Medium, start);
       gain.gain.exponentialRampToValueAtTime(0.001, start + 0.3);
       osc.connect(gain).connect(alertAudio.destination);
       osc.start(start);
@@ -3711,19 +3765,42 @@
     savedTitle = null;
   }
 
+  function fireAlert() {
+    if (tools.title) {
+      clearAlertTitle();
+      savedTitle = document.title;
+      document.title = "✓ Reply ready · " + savedTitle;
+    }
+    if (tools.sound) beep();
+  }
+
   function checkReply() {
-    if (!tools.alert) return;
+    if (!tools.alert || !pending) return;
+    const now = Date.now();
+    const length = replyLength();
+    if (length !== pending.length) {
+      pending.length = length;
+      pending.changedAt = now;
+    }
     if (isGenerating()) {
-      busySince = busySince || Date.now();
+      pending.sawStop = true;
+      pending.idleSince = 0;
       return;
     }
-    const longRun = busySince && Date.now() - busySince > 5000;
-    busySince = 0;
-    if (!longRun || (!document.hidden && document.hasFocus())) return;
-    clearAlertTitle();
-    savedTitle = document.title;
-    document.title = "✓ Reply ready · " + savedTitle;
-    beep();
+    pending.idleSince = pending.idleSince || now;
+    // A reply must have started, then stayed quiet for a few seconds
+    const started = pending.sawStop || pending.changedAt > 0;
+    if (!started) {
+      if (now - pending.at > 120000) pending = null;
+      return;
+    }
+    const quietFor = now - Math.max(pending.changedAt, pending.idleSince);
+    if (quietFor < (pending.sawStop ? 3000 : 8000)) return;
+    const took = Math.max(pending.changedAt, pending.idleSince) - pending.at;
+    pending = null;
+    if (took < tools.minSeconds * 1000) return;
+    if (tools.awayOnly && !document.hidden && document.hasFocus()) return;
+    fireAlert();
   }
 
   function initTools() {
@@ -3739,10 +3816,19 @@
         else if (alertAudio && alertAudio.state === "suspended") alertAudio.resume();
         const path = e.composedPath();
         if (toolsPanel && !path.includes(toolsPanel) && !path.includes(dockEl)) closeTools();
+      },
+      true,
+    );
+    // Send and stop buttons
+    document.addEventListener(
+      "click",
+      (e) => {
         const btn = e.target instanceof Element ? e.target.closest("button") : null;
-        if (btn && /send|submit/i.test((btn.getAttribute("aria-label") || "") + (btn.getAttribute("data-testid") || ""))) {
-          lastSendAt = Date.now();
-        }
+        if (!btn) return;
+        const label = (btn.getAttribute("aria-label") || "").trim();
+        const id = btn.getAttribute("data-testid") || "";
+        if (STOP_LABEL_RE.test(label) || id === "stop-button") pending = null;
+        else if (/^(send|submit|kirim)\b/i.test(label) || /send-button|submit/i.test(id)) armAlert();
       },
       true,
     );
