@@ -696,6 +696,7 @@
   let savedBodyOverflow = "";
 
   let preparedFile = null;
+  let txtNameInput = null;
 
   // Shadow DOM Refs
   let hostEl, shadowRoot, dockEl, handleBtn, handleIcon, handleDot;
@@ -1785,6 +1786,17 @@
 
   // -------------------- Paste to .TXT --------------------
 
+  function txtFileName() {
+    const custom = txtNameInput.value
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "")
+      .trim()
+      .replace(/(\.txt)+$/i, "")
+      .replace(/^\.+/, "")
+      .slice(0, 80)
+      .trim();
+    return (custom || "snippet-" + randomToken(8)) + ".txt";
+  }
+
   function findBestFileInput() {
     const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
     if (!inputs.length) return null;
@@ -1856,7 +1868,7 @@
       return;
     }
     const wasHidden = txtDragChip.style.display === "none";
-    const fileName = "snippet-" + randomToken(8) + ".txt";
+    const fileName = txtFileName();
     preparedFile = new File([raw], fileName, { type: "text/plain", lastModified: Date.now() });
     txtDragLabel.textContent = "Drag to chat: " + fileName;
     txtDragChip.style.setProperty("display", "flex");
@@ -2348,7 +2360,7 @@
       hidePreview(true);
       txtOpen = true;
       setCss(txtPanel, "display:flex");
-      positionPopover(txtPanel, dockEl, 322, 390);
+      positionPopover(txtPanel, dockEl, 322, 430);
       if (!instant) slidePanelIn(txtPanel, false);
       window.setTimeout(() => {
         if (txtOpen && txtArea) txtArea.focus();
@@ -2581,6 +2593,7 @@
       `background-color:${pal.surfaceSolid};border:1px solid ${pal.border};box-shadow:${pal.shadow};color:${pal.text}`,
     );
     setCss(txtArea, `background-color:${pal.inputBg};border:1px solid ${pal.divider};color:${pal.text}`);
+    setCss(txtNameInput, `background-color:${pal.inputBg};border:1px solid ${pal.divider};color:${pal.text}`);
     setCss(
       txtAttachBtn,
       `background-color:${pal.primaryBg};color:${pal.primaryText};border:1px solid ${pal.primaryBg}`,
@@ -2603,7 +2616,7 @@
       positionPopover(listPopover, railOpen ? railPanel : dockEl, 300, 420);
       renderListRows(listInput.value);
     }
-    if (txtOpen) positionPopover(txtPanel, dockEl, 322, 390);
+    if (txtOpen) positionPopover(txtPanel, dockEl, 322, 430);
     codeStates.forEach((state) => {
       if (state.barShell) styleCodeBar(state);
     });
@@ -2816,6 +2829,16 @@
     txtArea.spellcheck = false;
     txtArea.addEventListener("input", refreshDraftFile);
 
+    txtNameInput = makeEl(
+      "input",
+      "width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid rgba(128,128,128,0.35);background:transparent;color:inherit;font:12px system-ui,sans-serif",
+    );
+    txtNameInput.type = "text";
+    txtNameInput.placeholder = "File name (optional)";
+    txtNameInput.setAttribute("aria-label", "File name");
+    txtNameInput.spellcheck = false;
+    txtNameInput.addEventListener("input", refreshDraftFile);
+
     const txtRow = makeEl("div", STYLES.txtRow);
     txtAttachBtn = makeEl("button", STYLES.txtAttachBtn);
     txtAttachBtn.type = "button";
@@ -2826,7 +2849,7 @@
         txtStatus.textContent = "Paste some text first.";
         return;
       }
-      const fresh = new File([raw], "snippet-" + randomToken(8) + ".txt", {
+      const fresh = new File([raw], txtFileName(), {
         type: "text/plain",
         lastModified: Date.now(),
       });
@@ -2849,7 +2872,7 @@
         txtStatus.textContent = "Paste some text first.";
         return;
       }
-      const name = "snippet-" + randomToken(8) + ".txt";
+      const name = txtFileName();
       triggerDownload(txtArea.value, name, "text/plain;charset=utf-8");
       txtStatus.textContent = "Downloaded: " + name;
       showToast("Saved " + name);
@@ -2861,6 +2884,7 @@
     txtClearBtn.appendChild(makeIcon(ICONS.trash, 14, 1.9));
     txtClearBtn.addEventListener("click", () => {
       txtArea.value = "";
+      txtNameInput.value = "";
       refreshDraftFile();
       txtStatus.textContent = "Cleared.";
       txtArea.focus();
@@ -2882,8 +2906,8 @@
       txtStatus.textContent = "Dragging " + preparedFile.name;
     });
 
-    txtStatus = makeEl("div", STYLES.txtStatus, "Ready. Each upload gets a random filename.");
-    txtPanel.append(txtHead, txtArea, txtRow, txtDragChip, txtStatus);
+    txtStatus = makeEl("div", STYLES.txtStatus, "Ready. Leave the name empty for a random one.");
+    txtPanel.append(txtHead, txtNameInput, txtArea, txtRow, txtDragChip, txtStatus);
 
     // Top-center subtle feedback toast (stays clear of bottom chat input bars)
     toastEl = makeEl("div", STYLES.toastEl);
