@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         AI Chat QoL Suite
 // @namespace    https://github.com/lushyDEE/userscripts
-// @version      2.4.1
+// @version      2.4.2
 // @author       lushy
-// @description  Prompt jump rail, prompt library, draft saver, chat export, reply alerts, compact code blocks and paste-to-.txt for AI chat sites.
+// @description  Prompt jump rail, prompt library, draft saver, chat export, reliable reply alerts, compact code blocks and customizable paste-to-.txt for AI chat sites.
 // @license      MIT
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -28,6 +28,15 @@
 // @grant        GM_registerMenuCommand
 // @run-at       document-idle
 // ==/UserScript==
+
+// v2.4.2 changelog:
+// - Rebuilt reply-done detection: a send must be detected, assistant output must
+//   actually change, and the output must become stable before an alert can fire.
+// - Prevented repeated/false completion alerts from stale or decorative Stop buttons.
+// - Added alert sound, tab-title, background-only and completion-idle settings.
+// - Added dock side, collapsed startup, compact code, code wrapping and line-number settings.
+// - Added an optional custom filename to Paste to .TXT; blank names use a random snippet-*.txt.
+
 
 (function () {
   "use strict";
@@ -134,6 +143,7 @@
     txtHead: "display:flex;align-items:center;justify-content:space-between",
     txtArea:
       "width:100%;height:150px;resize:vertical;border-radius:8px;padding:9px;font-size:12px;line-height:1.45;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;outline:none;box-sizing:border-box",
+    txtName: "width:100%;height:33px;border-radius:8px;padding:0 9px;font-size:12px;font-family:inherit;outline:none;box-sizing:border-box",
     txtRow: "display:flex;align-items:center;gap:6px",
     txtAttachBtn:
       "flex:1;height:33px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:6px;-webkit-tap-highlight-color:transparent;transition:transform 110ms ease",
@@ -696,7 +706,7 @@
   let savedBodyOverflow = "";
 
   let preparedFile = null;
-  let txtNameInput = null;
+  let generatedTxtFilename = "";
 
   // Shadow DOM Refs
   let hostEl, shadowRoot, dockEl, handleBtn, handleIcon, handleDot;
@@ -704,7 +714,7 @@
   let railPanel, counterPill, prevPromptBtn, ticksBox, nextPromptBtn, searchToggleBtn;
   let previewCard, previewBadge, previewStatus, previewMeta, previewText;
   let listPopover, listTitle, listInput, listBody;
-  let txtPanel, txtArea, txtAttachBtn, txtDownloadBtn, txtClearBtn, txtDragChip, txtDragLabel, txtStatus;
+  let txtPanel, txtArea, txtNameInput, txtAttachBtn, txtDownloadBtn, txtClearBtn, txtDragChip, txtDragLabel, txtStatus;
   let toastEl, flashEl;
   let viewerEl, viewerHeader, viewerLangBadge, viewerLivePill, viewerLiveDot, viewerMeta;
   let viewerWrapBtn, viewerLinesBtn, viewerCopyBtn, viewerSaveBtn, viewerTxtBtn, viewerCloseBtn, viewerBody;
@@ -1786,15 +1796,18 @@
 
   // -------------------- Paste to .TXT --------------------
 
-  function txtFileName() {
-    const custom = txtNameInput.value
-      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "")
-      .trim()
-      .replace(/(\.txt)+$/i, "")
-      .replace(/^\.+/, "")
-      .slice(0, 80)
-      .trim();
-    return (custom || "snippet-" + randomToken(8)) + ".txt";
+  function getTxtFilename() {
+    const custom = txtNameInput ? txtNameInput.value.trim() : "";
+    if (custom) {
+      const safe = custom
+        .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
+        .replace(/\s+/g, " ")
+        .replace(/[. ]+$/g, "")
+        .slice(0, 100);
+      if (safe) return /\.txt$/i.test(safe) ? safe : safe + ".txt";
+    }
+    if (!generatedTxtFilename) generatedTxtFilename = "snippet-" + randomToken(8) + ".txt";
+    return generatedTxtFilename;
   }
 
   function findBestFileInput() {
@@ -1861,6 +1874,7 @@
     const hasContent = Boolean(raw.trim());
     if (!hasContent) {
       preparedFile = null;
+      generatedTxtFilename = "";
       txtDragChip.style.setProperty("display", "none");
       txtDot.style.setProperty("display", "none");
       handleDot.style.setProperty("display", "none");
@@ -1868,7 +1882,7 @@
       return;
     }
     const wasHidden = txtDragChip.style.display === "none";
-    const fileName = txtFileName();
+    const fileName = getTxtFilename();
     preparedFile = new File([raw], fileName, { type: "text/plain", lastModified: Date.now() });
     txtDragLabel.textContent = "Drag to chat: " + fileName;
     txtDragChip.style.setProperty("display", "flex");
@@ -2360,7 +2374,7 @@
       hidePreview(true);
       txtOpen = true;
       setCss(txtPanel, "display:flex");
-      positionPopover(txtPanel, dockEl, 322, 430);
+      positionPopover(txtPanel, dockEl, 322, 390);
       if (!instant) slidePanelIn(txtPanel, false);
       window.setTimeout(() => {
         if (txtOpen && txtArea) txtArea.focus();
@@ -2616,7 +2630,7 @@
       positionPopover(listPopover, railOpen ? railPanel : dockEl, 300, 420);
       renderListRows(listInput.value);
     }
-    if (txtOpen) positionPopover(txtPanel, dockEl, 322, 430);
+    if (txtOpen) positionPopover(txtPanel, dockEl, 322, 390);
     codeStates.forEach((state) => {
       if (state.barShell) styleCodeBar(state);
     });
@@ -2824,20 +2838,21 @@
       makeDockBtn(ICONS.close, "Close panel", () => setTxtOpen(false, false), 14).btn,
     );
 
+    txtNameInput = makeEl("input", STYLES.txtName);
+    txtNameInput.type = "text";
+    txtNameInput.maxLength = 100;
+    txtNameInput.autocomplete = "off";
+    txtNameInput.spellcheck = false;
+    txtNameInput.placeholder = "Optional filename (example: my-code.txt)";
+    txtNameInput.addEventListener("input", () => {
+      generatedTxtFilename = "";
+      refreshDraftFile();
+    });
+
     txtArea = makeEl("textarea", STYLES.txtArea);
     txtArea.placeholder = "Paste long code or text here...";
     txtArea.spellcheck = false;
     txtArea.addEventListener("input", refreshDraftFile);
-
-    txtNameInput = makeEl(
-      "input",
-      "width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid rgba(128,128,128,0.35);background:transparent;color:inherit;font:12px system-ui,sans-serif",
-    );
-    txtNameInput.type = "text";
-    txtNameInput.placeholder = "File name (optional)";
-    txtNameInput.setAttribute("aria-label", "File name");
-    txtNameInput.spellcheck = false;
-    txtNameInput.addEventListener("input", refreshDraftFile);
 
     const txtRow = makeEl("div", STYLES.txtRow);
     txtAttachBtn = makeEl("button", STYLES.txtAttachBtn);
@@ -2849,7 +2864,7 @@
         txtStatus.textContent = "Paste some text first.";
         return;
       }
-      const fresh = new File([raw], txtFileName(), {
+      const fresh = new File([raw], getTxtFilename(), {
         type: "text/plain",
         lastModified: Date.now(),
       });
@@ -2872,7 +2887,7 @@
         txtStatus.textContent = "Paste some text first.";
         return;
       }
-      const name = txtFileName();
+      const name = getTxtFilename();
       triggerDownload(txtArea.value, name, "text/plain;charset=utf-8");
       txtStatus.textContent = "Downloaded: " + name;
       showToast("Saved " + name);
@@ -2884,7 +2899,6 @@
     txtClearBtn.appendChild(makeIcon(ICONS.trash, 14, 1.9));
     txtClearBtn.addEventListener("click", () => {
       txtArea.value = "";
-      txtNameInput.value = "";
       refreshDraftFile();
       txtStatus.textContent = "Cleared.";
       txtArea.focus();
@@ -2906,7 +2920,7 @@
       txtStatus.textContent = "Dragging " + preparedFile.name;
     });
 
-    txtStatus = makeEl("div", STYLES.txtStatus, "Ready. Leave the name empty for a random one.");
+    txtStatus = makeEl("div", STYLES.txtStatus, "Leave the filename empty to use a random snippet name.");
     txtPanel.append(txtHead, txtNameInput, txtArea, txtRow, txtDragChip, txtStatus);
 
     // Top-center subtle feedback toast (stays clear of bottom chat input bars)
@@ -3284,19 +3298,20 @@
     "#prompt-textarea,div.ProseMirror[contenteditable='true'],rich-textarea [contenteditable='true'],[contenteditable='true'][role='textbox'],textarea:not([readonly]),div[contenteditable='true']";
   const STOP_LABEL_RE = /^(stop|stop (generating|streaming|response|responding|answering)|停止.*)$/i;
   const MAX_DRAFTS = 30;
-  const VOLUMES = { Low: 0.03, Medium: 0.08, High: 0.2 };
+
+  const ALERT_IDLE_PRESETS = [1800, 2800, 4200];
+  const MAX_PENDING_REPLY_MS = 10 * 60 * 1000;
 
   const tools = {
     prompts: loadSetting("prompts", []),
     drafts: Boolean(loadSetting("draftSaver", true)),
     alert: Boolean(loadSetting("replyAlert", true)),
-    sound: Boolean(loadSetting("alertSound", true)),
-    title: Boolean(loadSetting("alertTitle", true)),
-    awayOnly: Boolean(loadSetting("alertAwayOnly", true)),
-    volume: loadSetting("alertVolume", "Medium"),
-    minSeconds: Number(loadSetting("alertMinSeconds", 5)),
-    slash: Boolean(loadSetting("slashMenu", true)),
+    alertSound: Boolean(loadSetting("replyAlertSound", true)),
+    alertTitle: Boolean(loadSetting("replyAlertTitle", true)),
+    alertHiddenOnly: Boolean(loadSetting("replyAlertHiddenOnly", true)),
+    alertIdleMs: Number(loadSetting("replyAlertIdleMs", 2800)),
   };
+  if (!ALERT_IDLE_PRESETS.includes(tools.alertIdleMs)) tools.alertIdleMs = 2800;
 
   let toolsPanel = null;
   let slashMenu = null;
@@ -3306,10 +3321,11 @@
   let draftTimer = 0;
   let liveDraftKey = "";
   let lastSendAt = 0;
+  let lastSendSignalAt = 0;
   let checkedDraftKey = "";
-  let pending = null;
   let savedTitle = null;
   let alertAudio = null;
+  let replyRun = null;
 
   function findComposer() {
     let best = null;
@@ -3444,47 +3460,72 @@
     });
     toolsPanel.append(nameInput, textInput, save);
 
-    const toggle = (label, key, settingKey) =>
-      toolButton(`${label}: ${tools[key] ? "On" : "Off"}`, () => {
+    const toggle = (label, key, settingKey) => {
+      const btn = toolButton(`${label}: ${tools[key] ? "On" : "Off"}`, () => {
         tools[key] = !tools[key];
         saveSetting(settingKey, tools[key]);
         if (key === "drafts" && !tools[key]) saveSetting("drafts", {});
+        if (key === "alert" && !tools[key]) clearAlertTitle();
         openTools();
       });
-    const cycle = (label, key, settingKey, options, suffix) =>
-      toolButton(`${label}: ${tools[key]}${suffix}`, () => {
-        tools[key] = options[(options.indexOf(tools[key]) + 1) % options.length];
-        saveSetting(settingKey, tools[key]);
-        openTools();
-      });
-    const heading = (text) => makeEl("strong", "margin-top:6px", text);
-
+      return btn;
+    };
     toolsPanel.append(
-      heading("Chat"),
+      makeEl("strong", "margin-top:6px", "Chat"),
       toolButton("Export chat as Markdown", exportChat),
       toggle("Draft saver", "drafts", "draftSaver"),
-      toggle("/ prompt menu", "slash", "slashMenu"),
-      heading("Reply alert"),
-      toggle("Reply alert", "alert", "replyAlert"),
-      toggle("Sound", "sound", "alertSound"),
-      cycle("Volume", "volume", "alertVolume", Object.keys(VOLUMES), ""),
-      toggle("Tab title", "title", "alertTitle"),
-      toggle("Only when I'm away", "awayOnly", "alertAwayOnly"),
-      cycle("Skip replies under", "minSeconds", "alertMinSeconds", [0, 5, 15, 30, 60], "s"),
-      toolButton("Test alert", () => {
-        fireAlert();
-        window.setTimeout(clearAlertTitle, 3000);
+      toggle("Reply-done alert", "alert", "replyAlert"),
+      makeEl("strong", "margin-top:8px", "Alert settings"),
+    );
+
+    const prefToggle = (label, key, storageKey, onChange) => {
+      const btn = toolButton(`${label}: ${tools[key] ? "On" : "Off"}`, () => {
+        tools[key] = !tools[key];
+        saveSetting(storageKey, tools[key]);
+        if (typeof onChange === "function") onChange();
+        openTools();
+      });
+      return btn;
+    };
+    toolsPanel.append(
+      prefToggle("Completion sound", "alertSound", "replyAlertSound"),
+      prefToggle("Tab title indicator", "alertTitle", "replyAlertTitle", () => {
+        if (!tools.alertTitle) clearAlertTitle();
       }),
-      heading("Layout"),
+      prefToggle("Only alert in background", "alertHiddenOnly", "replyAlertHiddenOnly"),
+      toolButton(`Wait for stable reply: ${(tools.alertIdleMs / 1000).toFixed(1)}s`, () => {
+        const current = ALERT_IDLE_PRESETS.indexOf(tools.alertIdleMs);
+        tools.alertIdleMs = ALERT_IDLE_PRESETS[(current + 1) % ALERT_IDLE_PRESETS.length];
+        saveSetting("replyAlertIdleMs", tools.alertIdleMs);
+        openTools();
+      }),
+      makeEl("strong", "margin-top:8px", "Interface settings"),
       toolButton(`Dock side: ${userState.side === "left" ? "Left" : "Right"}`, () => {
         userState.side = userState.side === "left" ? "right" : "left";
         saveSetting("side", userState.side);
         refreshAll(true);
         openTools();
       }),
-      toolButton(`Compact code: ${userState.compactCode ? "On" : "Off"}`, () => {
+      toolButton(`Start with dock collapsed: ${userState.collapsed ? "On" : "Off"}`, () => {
+        userState.collapsed = !userState.collapsed;
+        saveSetting("collapsed", userState.collapsed);
+        refreshAll(true);
+        openTools();
+      }),
+      toolButton(`Compact code blocks: ${userState.compactCode ? "On" : "Off"}`, () => {
         toggleCompactCode();
-        refreshAll(false);
+        openTools();
+      }),
+      toolButton(`Code preview wrapping: ${userState.viewerWrap ? "On" : "Off"}`, () => {
+        userState.viewerWrap = !userState.viewerWrap;
+        saveSetting("viewerWrap", userState.viewerWrap);
+        if (viewerState) renderViewer(true);
+        openTools();
+      }),
+      toolButton(`Code preview line numbers: ${userState.viewerLineNums ? "On" : "Off"}`, () => {
+        userState.viewerLineNums = !userState.viewerLineNums;
+        saveSetting("viewerLineNums", userState.viewerLineNums);
+        if (viewerState) renderViewer(true);
         openTools();
       }),
     );
@@ -3511,7 +3552,7 @@
   }
 
   function updateSlash(composer) {
-    const match = tools.slash ? /^\/([^\n\/]{0,40})$/.exec(readComposer(composer)) : null;
+    const match = /^\/([^\n\/]{0,40})$/.exec(readComposer(composer));
     const query = match ? match[1].toLowerCase() : null;
     const found = query === null ? [] : tools.prompts.filter((p) => p.name.toLowerCase().includes(query)).slice(0, 6);
     closeSlash();
@@ -3560,8 +3601,7 @@
       return;
     }
     if (e.key === "Escape") closeTools();
-    const composer = e.key === "Enter" && !e.shiftKey && !e.isComposing ? composerFrom(e.target) : null;
-    if (composer && readComposer(composer).trim()) armAlert();
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && composerFrom(e.target)) recordSendIntent();
   }
 
   // Draft saver
@@ -3717,96 +3757,181 @@
     showToast(replies.length ? "Chat exported" : "Exported your prompts only: no replies found");
   }
 
-  // Reply-done alert: only after you send something, and only once per message
+  // Reply-done alert
+  //
+  // A stop button alone is not proof that generation happened. We arm a run
+  // only after a send action, then require assistant text to actually change.
+  // Completion is accepted only after the stop control disappears and the
+  // assistant output remains unchanged for the configured idle window.
+
+  function getAssistantSnapshot() {
+    if (!activeAdapter.aiExclude) return "";
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll(activeAdapter.aiExclude)).filter(
+        (node) =>
+          node instanceof HTMLElement &&
+          node.isConnected &&
+          !node.closest("#" + HOST_ID) &&
+          !node.matches(THINKING_EXCLUDE) &&
+          !node.closest(THINKING_EXCLUDE),
+      );
+    } catch (err) {
+      return "";
+    }
+    const outermost = nodes.filter(
+      (node, index) => !nodes.some((other, otherIndex) => otherIndex !== index && other.contains(node)),
+    );
+    return outermost
+      .slice(-4)
+      .map((node) => {
+        const clone = node.cloneNode(true);
+        clone.querySelectorAll(
+          `${THINKING_EXCLUDE},button,[role="button"],svg,[aria-hidden="true"],.sr-only,.visually-hidden`,
+        ).forEach((item) => item.remove());
+        return (clone.textContent || "").replace(/\s+/g, " ").trim().slice(-5000);
+      })
+      .join("\u241e");
+  }
 
   function isGenerating() {
-    return Array.from(document.querySelectorAll("button,[role='button']")).some((btn) => {
-      const label = (btn.getAttribute("aria-label") || "").trim();
-      const isStop = STOP_LABEL_RE.test(label) || btn.getAttribute("data-testid") === "stop-button";
-      return isStop && btn.getClientRects().length > 0;
+    const candidates = document.querySelectorAll(
+      "button,[role='button'],[data-testid='stop-button'],[aria-label*='Stop'],[title*='Stop']",
+    );
+    return Array.from(candidates).some((btn) => {
+      if (!(btn instanceof HTMLElement) || btn.closest("#" + HOST_ID)) return false;
+      const labels = [
+        btn.getAttribute("aria-label") || "",
+        btn.getAttribute("title") || "",
+        btn.textContent || "",
+      ];
+      const testId = btn.getAttribute("data-testid") || "";
+      const isStop =
+        labels.some((label) => STOP_LABEL_RE.test(label.trim())) ||
+        testId === "stop-button" ||
+        /stop.*button/i.test(testId);
+      if (!isStop || !btn.getClientRects().length) return false;
+      const style = window.getComputedStyle(btn);
+      return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) > 0.05;
     });
   }
 
-  function replyLength() {
-    try {
-      let total = 0;
-      document.querySelectorAll(activeAdapter.aiExclude).forEach((node) => {
-        total += node.textContent.length;
-      });
-      return total;
-    } catch (err) {
-      return 0;
-    }
-  }
-
-  function armAlert() {
-    lastSendAt = Date.now();
-    pending = { at: lastSendAt, length: replyLength(), changedAt: 0, sawStop: false };
+  function recordSendIntent() {
+    const now = Date.now();
+    lastSendAt = now;
+    // Pointerdown, click, keydown and form-submit may all describe the same
+    // single send. De-duplicate those events to avoid resetting the baseline.
+    if (now - lastSendSignalAt < 850) return;
+    lastSendSignalAt = now;
+    clearAlertTitle();
+    const baseline = getAssistantSnapshot();
+    replyRun = {
+      startedAt: now,
+      baseline,
+      lastSnapshot: baseline,
+      lastActivityAt: 0,
+      outputChanged: false,
+      sawStop: false,
+      shouldNotify: tools.alert,
+    };
   }
 
   function beep() {
     if (!alertAudio) return;
-    [660, 880].forEach((hz, i) => {
-      const osc = alertAudio.createOscillator();
-      const gain = alertAudio.createGain();
-      const start = alertAudio.currentTime + i * 0.15;
-      osc.frequency.value = hz;
-      gain.gain.setValueAtTime(VOLUMES[tools.volume] || VOLUMES.Medium, start);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.3);
-      osc.connect(gain).connect(alertAudio.destination);
-      osc.start(start);
-      osc.stop(start + 0.3);
-    });
+    try {
+      if (alertAudio.state === "suspended") alertAudio.resume();
+      [660, 880].forEach((hz, i) => {
+        const osc = alertAudio.createOscillator();
+        const gain = alertAudio.createGain();
+        const start = alertAudio.currentTime + i * 0.15;
+        osc.frequency.value = hz;
+        gain.gain.setValueAtTime(0.08, start);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.3);
+        osc.connect(gain).connect(alertAudio.destination);
+        osc.start(start);
+        osc.stop(start + 0.3);
+      });
+    } catch (err) {
+      /* Audio is optional; generation detection must keep working without it. */
+    }
   }
 
   function clearAlertTitle() {
     if (savedTitle === null) return;
-    if (document.title.startsWith("✓ ")) document.title = savedTitle;
+    if (document.title.startsWith("✓ Reply ready · ")) {
+      document.title = savedTitle;
+    }
     savedTitle = null;
   }
 
-  function fireAlert() {
-    if (tools.title) {
+  function notifyReplyReady() {
+    if (!replyRun || !replyRun.shouldNotify || !tools.alert) return;
+    const background = document.hidden || !document.hasFocus();
+    if (tools.alertHiddenOnly && !background) return;
+
+    if (tools.alertTitle) {
       clearAlertTitle();
       savedTitle = document.title;
       document.title = "✓ Reply ready · " + savedTitle;
     }
-    if (tools.sound) beep();
+    if (tools.alertSound) beep();
   }
 
   function checkReply() {
-    if (!tools.alert || !pending) return;
+    if (!replyRun) return;
     const now = Date.now();
-    const length = replyLength();
-    if (length !== pending.length) {
-      pending.length = length;
-      pending.changedAt = now;
-    }
-    if (isGenerating()) {
-      pending.sawStop = true;
-      pending.idleSince = 0;
+
+    // Give up quietly if this send never produces an assistant response.
+    if (now - replyRun.startedAt > MAX_PENDING_REPLY_MS) {
+      replyRun = null;
       return;
     }
-    pending.idleSince = pending.idleSince || now;
-    // A reply must have started, then stayed quiet for a few seconds
-    const started = pending.sawStop || pending.changedAt > 0;
-    if (!started) {
-      if (now - pending.at > 120000) pending = null;
+
+    const snapshot = getAssistantSnapshot();
+    if (snapshot !== replyRun.lastSnapshot) {
+      replyRun.lastSnapshot = snapshot;
+      replyRun.outputChanged = snapshot !== replyRun.baseline;
+      if (replyRun.outputChanged) replyRun.lastActivityAt = now;
+    }
+
+    const stopVisible = isGenerating();
+    if (stopVisible) {
+      replyRun.sawStop = true;
       return;
     }
-    const quietFor = now - Math.max(pending.changedAt, pending.idleSince);
-    if (quietFor < (pending.sawStop ? 3000 : 8000)) return;
-    const took = Math.max(pending.changedAt, pending.idleSince) - pending.at;
-    pending = null;
-    if (took < tools.minSeconds * 1000) return;
-    if (tools.awayOnly && !document.hidden && document.hasFocus()) return;
-    fireAlert();
+
+    // No changed assistant output means no completed reply. This is what
+    // prevents stale or decorative Stop buttons from causing "done" alerts.
+    if (!replyRun.outputChanged || !replyRun.lastActivityAt) return;
+
+    const idleFor = now - replyRun.lastActivityAt;
+    if (idleFor < tools.alertIdleMs) return;
+
+    notifyReplyReady();
+    replyRun = null;
   }
 
   function initTools() {
     window.addEventListener("keydown", handleToolKeys, true);
     document.addEventListener("input", handleToolInput, true);
+    document.addEventListener("click", (e) => {
+      const btn = e.target instanceof Element ? e.target.closest("button,[role='button']") : null;
+      if (!btn || btn.closest("#" + HOST_ID)) return;
+      if (/send|submit/i.test(
+        (btn.getAttribute("aria-label") || "") + " " +
+        (btn.getAttribute("data-testid") || "") + " " +
+        (btn.getAttribute("title") || "")
+      )) recordSendIntent();
+    }, true);
+    document.addEventListener("submit", (e) => {
+      const form = e.target;
+      const composer = findComposer();
+      if (form instanceof HTMLFormElement && composer && form.contains(composer)) recordSendIntent();
+    }, true);
     window.addEventListener("focus", clearAlertTitle);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) clearAlertTitle();
+    });
     document.addEventListener(
       "pointerdown",
       (e) => {
@@ -3816,24 +3941,18 @@
         else if (alertAudio && alertAudio.state === "suspended") alertAudio.resume();
         const path = e.composedPath();
         if (toolsPanel && !path.includes(toolsPanel) && !path.includes(dockEl)) closeTools();
-      },
-      true,
-    );
-    // Send and stop buttons
-    document.addEventListener(
-      "click",
-      (e) => {
-        const btn = e.target instanceof Element ? e.target.closest("button") : null;
-        if (!btn) return;
-        const label = (btn.getAttribute("aria-label") || "").trim();
-        const id = btn.getAttribute("data-testid") || "";
-        if (STOP_LABEL_RE.test(label) || id === "stop-button") pending = null;
-        else if (/^(send|submit|kirim)\b/i.test(label) || /send-button|submit/i.test(id)) armAlert();
+        const btn = e.target instanceof Element ? e.target.closest("button,[role='button']") : null;
+        if (btn && /send|submit/i.test(
+          (btn.getAttribute("aria-label") || "") + " " +
+          (btn.getAttribute("data-testid") || "") + " " +
+          (btn.getAttribute("title") || "")
+        )) recordSendIntent();
       },
       true,
     );
     window.setInterval(() => {
       if (!userState.enabled || !isSupportedRoute()) {
+        replyRun = null;
         closeTools();
         closeSlash();
         hideDraftChip();
