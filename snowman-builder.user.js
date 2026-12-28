@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Snowman Builder for AI Chats
 // @namespace    https://github.com/lushyDEE/userscripts
-// @version      4.0.0
+// @version      4.1.0
 // @author       lushy
 // @description  Falling snow on AI chat sites. Roll snowballs on the prompt box, stack them into snowmen, and optionally let the AI know what you built.
 // @license      MIT
@@ -50,8 +50,7 @@
   const MAX_SLOPE = 2.5;
   const BOX_SCAN_INTERVAL_MS = 450;
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const CTX_OPEN = "[[SNOW_CTX]]";
-  const CTX_CLOSE = "[[/SNOW_CTX]]";
+  const CTX_OPEN = "";
   const CTX_STRIP_REGEX = /\s*\[\[SNOW_CTX\]\][\s\S]*?\[\[\/SNOW_CTX\]\]/g;
   const SNOW_TRIGGER_REGEX =
     /\b(snow(y|ing|fall|flakes?|m[ae]n|balls?)?|snow (man|men|ball|flake)s?|winter|christmas|salju(nya)?|boneka salju|bola salju)\b/i;
@@ -296,6 +295,7 @@
     if (state.recentActions.length > MAX_RECENT_ACTIONS) {
       state.recentActions.shift();
     }
+    tellPet({ type: "action", text: actionText });
   }
 
   function getDriftStats(driftArray) {
@@ -2271,8 +2271,12 @@
     setCanvasInteractiveCursor("");
   }
 
+  function isPetTarget(target) {
+    return target instanceof Element && target.id === "pb-host";
+  }
+
   function handlePointerDown(event) {
-    if (!canvas || event.button !== 0) {
+    if (!canvas || event.button !== 0 || isPetTarget(event.target)) {
       return;
     }
     if (uiContainer && uiContainer.contains(event.target)) {
@@ -2490,6 +2494,11 @@
       return;
     }
 
+    if (isPetTarget(event.target)) {
+      setCanvasInteractiveCursor("");
+      return;
+    }
+
     if (stepDist > 0.5) {
       if (isPointInBoxSnow(posX, posY)) {
         pushSnowWithCursor("box", posX, stepDx, instantSpeed);
@@ -2512,7 +2521,7 @@
   }
 
   function handleDoubleClick(event) {
-    if (!canvas || (uiContainer && uiContainer.contains(event.target))) {
+    if (!canvas || isPetTarget(event.target) || (uiContainer && uiContainer.contains(event.target))) {
       return;
     }
     const hit = hitTestBallOrSnowman(event.clientX, event.clientY);
@@ -2524,7 +2533,7 @@
   }
 
   function handleContextMenu(event) {
-    if (!canvas || (uiContainer && uiContainer.contains(event.target))) {
+    if (!canvas || isPetTarget(event.target) || (uiContainer && uiContainer.contains(event.target))) {
       return;
     }
     const hit = hitTestBallOrSnowman(event.clientX, event.clientY);
@@ -2905,6 +2914,174 @@
     ctx.globalAlpha = 1;
   }
 
+  // ---- Pet on the page ----
+  let pet = null;
+  let petPrev = null;
+  let petTravel = 0;
+
+  function tellPet(message) {
+    document.dispatchEvent(new CustomEvent("pbx:snow", { detail: JSON.stringify(message) }));
+  }
+
+  function petIsLive() {
+    return Boolean(pet) && performance.now() - pet.seen < 500;
+  }
+
+  function petSurface(posX, feetY) {
+    const box = state.boxRect;
+    if (box && posX >= box.left && posX <= box.right && feetY > box.top - 70 && feetY < box.top + 24) {
+      return "box";
+    }
+    return feetY > state.viewportHeight - 70 ? "floor" : null;
+  }
+
+  function handlePetCommand(command) {
+    const direction = pet.x > state.viewportWidth / 2 ? -1 : 1;
+    const besideX = (distance) => clamp(pet.x + direction * distance, 24, state.viewportWidth - 24);
+    if (command.manual) {
+      pushUndoSnapshot();
+    }
+    if (command.cmd === "roll") {
+      createSnowball(besideX(pet.w / 2 + 16), pet.feet - 12, 9, false);
+      logSnowAction("the pet started rolling a snowball");
+    } else if (command.cmd === "build" && state.snowmen.length < MAX_SNOWMEN) {
+      const baseX = besideX(pet.w / 2 + 48);
+      const bottom = createSnowball(baseX, pet.feet - 18, 18, petSurface(baseX, pet.feet) === "box");
+      const top = createSnowball(baseX, pet.feet - 44, 12, false);
+      state.balls = state.balls.filter((ball) => ball !== bottom && ball !== top);
+      createSnowmanFromBalls(bottom, top);
+    } else if (command.cmd === "throw") {
+      const startX = besideX(pet.w / 2 + 10);
+      const startY = pet.feet - pet.h - 6;
+      let target = null;
+      state.snowmen.forEach((snowman) => {
+        if (!target || Math.abs(snowman.posX - pet.x) < Math.abs(target.posX - pet.x)) {
+          target = snowman;
+        }
+      });
+      const metrics = target ? getSnowmanMetrics(target) : null;
+      const goal = metrics ? metrics[metrics.length - 1] : null;
+      const goalX = goal ? goal.centerX : besideX(260);
+      const goalY = goal ? goal.centerY : startY;
+      const flight = 0.55;
+      const ball = createSnowball(startX, startY, 7, false);
+      ball.velX = ((goalX - startX) / flight) * 1.14;
+      ball.velY = (goalY - startY - 0.5 * GRAVITY * flight * flight) / flight;
+      ball.thrown = true;
+      logSnowAction("the pet threw a snowball");
+    }
+  }
+
+  document.addEventListener("pbx:pet", (event) => {
+    try {
+      const message = JSON.parse(event.detail);
+      if (message.type === "state") {
+        pet = { ...message, seen: performance.now() };
+      } else if (!petIsLive()) {
+        return;
+      } else if (message.type === "command") {
+        handlePetCommand(message);
+      } else if (message.type === "shake") {
+        spawnParticles(pet.x, pet.feet - pet.h, 14, 0, -70, 3);
+      }
+    } catch (error) {
+      // Ignore malformed messages.
+    }
+  });
+
+  function stepThrownBalls() {
+    state.balls.slice().forEach((ball) => {
+      if (!ball.thrown) {
+        return;
+      }
+      if (ball.onBox || ball.onFloor || (state.grabDrag && state.grabDrag.ball === ball)) {
+        ball.thrown = false;
+        return;
+      }
+      for (const snowman of state.snowmen) {
+        const hit = getSnowmanMetrics(snowman).some(
+          (seg) => Math.hypot(ball.posX - seg.centerX, ball.posY - seg.centerY) < seg.radius + ball.radius,
+        );
+        if (hit) {
+          snowman.wobbleVel += ball.velX >= 0 ? 2 : -2;
+          shatterBall(ball, 500, "hit a snowman with a snowball");
+          return;
+        }
+      }
+    });
+  }
+
+  function stepPet(deltaTime) {
+    stepThrownBalls();
+    if (!petIsLive()) {
+      petPrev = null;
+      return;
+    }
+    const surface = petSurface(pet.x, pet.feet);
+    const flying = pet.mode === "parachute" || pet.mode === "rocket";
+    const moveX = petPrev ? pet.x - petPrev.x : 0;
+    const direction = moveX >= 0 ? 1 : -1;
+
+    if (surface && !flying) {
+      if (petPrev && (petPrev.flying || !petPrev.surface)) {
+        spawnParticles(pet.x, pet.feet, 14, 0, -90, 3.4);
+      }
+      petTravel += Math.abs(moveX);
+      if (petTravel > (pet.drag ? 6 : 14)) {
+        petTravel = 0;
+        pushSnowWithCursor(surface, pet.x, moveX, pet.drag ? 500 : 130);
+        spawnParticles(pet.x - direction * pet.w * 0.3, pet.feet, 1, -direction * 40, -50, 2.4);
+      }
+    }
+
+    const bodyY = pet.feet - pet.h / 2;
+    state.balls.slice().forEach((ball) => {
+      if (ball.thrown || (state.grabDrag && state.grabDrag.ball === ball)) {
+        return;
+      }
+      const reach = ball.radius + pet.w * 0.34;
+      const offsetX = ball.posX - pet.x;
+      if (Math.abs(offsetX) >= reach || Math.abs(ball.posY - bodyY) >= ball.radius + pet.h * 0.45) {
+        return;
+      }
+      const speed = Math.hypot(ball.velX, ball.velY);
+      const side = offsetX >= 0 ? 1 : -1;
+      if (speed > 330 && !pet.drag) {
+        shatterBall(ball, speed, "hit the pet with a snowball");
+        tellPet({ type: "hit", speed });
+        return;
+      }
+      ball.velX = side * Math.max(60, (Math.abs(moveX) / deltaTime) * 1.3);
+      ball.posX = pet.x + side * reach;
+      ball.rotation += moveX / Math.max(4, ball.radius);
+      if (surface && Math.abs(moveX) > 0.3) {
+        const scooped = scoopSnowFromDrift(surface, ball.posX, ball.radius);
+        ball.radius = Math.min(
+          getMaxBallRadius(),
+          Math.sqrt(ball.radius * ball.radius + scooped * 1.8 * getCollectFactor() + Math.abs(moveX)),
+        );
+      }
+    });
+
+    state.snowmen.forEach((snowman) => {
+      const touching =
+        Math.abs(snowman.posX - pet.x) < snowman.segments[0].radius + pet.w * 0.3 &&
+        Math.abs(snowman.baseY - pet.feet) < 50;
+      if (touching && Math.abs(moveX) > 0.3 && Math.abs(snowman.wobbleVel) < 0.3) {
+        snowman.wobbleVel += direction * 1.4;
+      }
+    });
+
+    let depth = 0;
+    if (surface === "box") {
+      depth = getBoxDriftAt(pet.x);
+    } else if (surface === "floor") {
+      depth = getFloorDriftAt(pet.x);
+    }
+    petPrev = { x: pet.x, surface, flying };
+    tellPet({ type: "tick", depth, snowing: settings.snowfallEnabled });
+  }
+
   function mainLoop(nowMs) {
     const rawDelta = (nowMs - state.lastFrameTime) / 1000;
     const deltaTime = clamp(rawDelta, 0.001, 0.05);
@@ -2915,6 +3092,7 @@
     updateFlakes(deltaTime);
     relaxDrift(state.boxDrift, MAX_SLOPE);
     relaxDrift(state.floorDrift, MAX_SLOPE);
+    stepPet(deltaTime);
     stepBallsAndSnowmen(deltaTime);
     updateParticles(deltaTime);
     renderScene();
