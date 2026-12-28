@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixel Buddies for AI Chats
 // @namespace    https://github.com/lushyDEE/userscripts
-// @version      8.0.0
+// @version      8.1.0
 // @description  A small pixel pet that sits on your AI chat box, reacts while replies are written, and can be repainted in a built-in editor.
 // @author       lushy
 // @license      MIT
@@ -917,7 +917,7 @@ button,input,textarea{font:inherit;color:inherit}
         ok: 1,
         min: mn,
         max: ri >= l ? ri : mn,
-        hy: Math.max(12, Math.min(innerHeight - ht + trim - 8, r.top - ht + trim)),
+        hy: Math.max(12, Math.min(innerHeight - ht + trim - 8, r.top - ht + trim - snow.lift)),
         r,
       };
     }
@@ -925,7 +925,7 @@ button,input,textarea{font:inherit;color:inherit}
       ok: 0,
       min: 12,
       max: Math.max(12, innerWidth - w - 28),
-      hy: Math.max(12, innerHeight - ht - 22),
+      hy: Math.max(12, innerHeight - ht - 22 - snow.lift),
     };
   };
 
@@ -1343,6 +1343,7 @@ button,input,textarea{font:inherit;color:inherit}
     const top = -(ht - trim) + (S.mode === "spin" ? ht * 0.42 : 0);
     if (S.mode === "parachute") drawChute(m, rows, -w / 2, top, sc);
     drawSprite(rows, m, -w / 2, top, sc);
+    drawSnowCap(rows, -w / 2, top, sc);
     drawHat(ctx, getMid(), rows, -w / 2, top, sc);
     ctx.restore();
     if (S.mode === "dizzy")
@@ -2580,6 +2581,15 @@ button,input,textarea{font:inherit;color:inherit}
           ["Nap", nap],
         ]),
       );
+      if (snowLive())
+        add(
+          el("div", { cls: "pb-sec", txt: "Snow" }),
+          actions([
+            ["Throw ball", () => snowPlay("throw")],
+            ["Roll ball", () => snowPlay("roll")],
+            ["Build one", () => snowPlay("build")],
+          ]),
+        );
     } else if (menuTab === "AI") {
       add(
         actions([
@@ -2842,12 +2852,125 @@ button,input,textarea{font:inherit;color:inherit}
     }
   });
 
+  /* Snow on the page */
+  const snow = { seen: 0, depth: 0, lift: 0, snowing: false, cap: 0, play: 30 };
+  const snowLive = () => performance.now() - snow.seen < 500;
+  const toSnow = (message) =>
+    document.dispatchEvent(new CustomEvent("pbx:pet", { detail: JSON.stringify(message) }));
+
+  const snowPlay = (cmd, manual = true) => {
+    if (!snowLive() || busy()) return;
+    wake();
+    toSnow({ type: "command", cmd, manual });
+    if (cmd === "throw") {
+      S.dir = S.x + met().w / 2 > innerWidth / 2 ? -1 : 1;
+      wave();
+    } else if (cmd === "roll") {
+      const b = bounds();
+      S.tRat = S.x + met().w / 2 > innerWidth / 2 ? 0 : 1;
+      if (b.max - b.min > 40) S.mode = "walk";
+      popEmote("bolt", 1.2);
+    } else popEmote("bulb", 1.5);
+  };
+
+  const SNOW_LINES = [
+    [/built a 2-tier/, "A snow friend!", wave],
+    [/upgraded a snowman/, "Ooh, a top hat!", spin],
+    [/unstacked/, "Aw, my friend...", null],
+    [/hit a snowman/, "Bullseye!", dance],
+    [/crumbled|smashed/, "Poof!", null],
+    [/cleared all snow/, "Where did it all go?", null],
+    [/snow flurry/, "More snow!", dance],
+  ];
+
+  document.addEventListener("pbx:snow", (event) => {
+    let message;
+    try {
+      message = JSON.parse(event.detail);
+    } catch {
+      return;
+    }
+    if (message.type === "tick") {
+      snow.seen = performance.now();
+      snow.depth = message.depth;
+      snow.snowing = message.snowing;
+    } else if (cfg.hide || !snowLive()) {
+      return;
+    } else if (message.type === "hit") {
+      wake();
+      snow.cap = 1;
+      if (message.speed > 750) dizzy();
+      else {
+        S.hopV = -220;
+        S.sx = 1.25;
+        S.sy = 0.76;
+        popEmote("bolt", 1.2);
+        tone(300, 180, 0.12, "square", 0.03);
+      }
+      say(pick(["Hey! Snowball!", "Brr, cold!", "I'll get you back!"]), 1600);
+    } else if (message.type === "action") {
+      const found = SNOW_LINES.find(([pattern]) => pattern.test(message.text));
+      if (!found || Date.now() - lastReaction < 4000) return;
+      lastReaction = Date.now();
+      say(found[1], 1800);
+      if (found[2] && !S.drag && S.mode !== "walk") found[2]();
+    }
+  });
+
+  /* Tells the snow where the pet is, and gathers flakes on its head. */
+  const syncSnow = (dt) => {
+    const { w, ht, trim } = met();
+    toSnow({
+      type: "state",
+      x: S.x + w / 2,
+      feet: S.y + S.hopY + ht - trim,
+      w,
+      h: ht - trim,
+      mode: S.mode,
+      drag: !!S.drag,
+    });
+    const live = snowLive();
+    const sink = live && !busy() && !S.drag ? Math.min(30, snow.depth * 0.5) : 0;
+    snow.lift += (sink - snow.lift) * Math.min(1, dt * 8);
+    if (!live) {
+      snow.cap = 0;
+      return;
+    }
+    const shaking = S.drag || busy() || ["spin", "dance", "dizzy", "celebrate"].includes(S.mode) || S.hopY < -8;
+    if (shaking) {
+      if (snow.cap > 0.25) toSnow({ type: "shake" });
+      snow.cap = 0;
+    } else if (snow.snowing) snow.cap = Math.min(1, snow.cap + dt / 40);
+    else snow.cap = Math.max(0, snow.cap - dt / 20);
+
+    /* now and then the pet plays on its own */
+    if (cfg.walk && !S.gen && !S.menu && S.mode === "idle") {
+      snow.play -= dt;
+      if (snow.play <= 0) {
+        snow.play = 35 + Math.random() * 40;
+        snowPlay(Math.random() < 0.6 ? "roll" : "throw", false);
+      }
+    }
+  };
+
+  const drawSnowCap = (rows, ox, oy, sc) => {
+    if (snow.cap < 0.15) return;
+    const depth = Math.max(1, Math.round(snow.cap * sc * 1.3));
+    for (let c = 0; c < COLS; c++) {
+      const r = rows.findIndex((row) => row[c] !== ".");
+      if (r < 0 || r > ROWS / 2) continue;
+      ctx.fillStyle = "#f8fbff";
+      ctx.fillRect(Math.round(ox + c * sc), Math.round(oy + r * sc - depth / 2), sc, depth);
+    }
+  };
+
   const loop = (now) => {
     const dt = Math.min(0.05, Math.max(0.001, (now - S.lastF) / 1000));
     S.lastF = now;
     refreshDom(0);
     if (!cfg.hide) {
       step(dt, now);
+      syncSnow(dt);
       render();
       drawFx(dt);
     } else fx.clearRect(0, 0, innerWidth, innerHeight);
